@@ -1,0 +1,94 @@
+import numpy as np
+import pandas as pd
+import deepxde as dde
+from sklearn.preprocessing import MinMaxScaler
+from scipy.optimize import differential_evolution
+
+# 1. Gere os dados sintéticos
+N = 50000
+E1 = np.random.uniform(0.1, 1e4, N)      # intervalos realistas para melhorar aprendizado da rede
+v1 = np.random.uniform(0.0, 0.49, N)
+E2 = np.random.uniform(0.1, 1e4, N)
+v2 = np.random.uniform(0.0, 0.49, N)
+delta = np.random.uniform(0.0, 1.0, N)
+X_all = np.stack([E1, v1, E2, v2, delta], axis=1)
+
+def avg(x1, x2, delta):
+    return delta * x1 + (1 - delta) * x2
+
+def formulas(X):
+    E1, v1, E2, v2, delta = X.T
+    h1111 = avg(E1 / (1 - v1 ** 2), E2 / (1 - v2 ** 2), delta) \
+            + (avg(v1 / (1 - v1), v2 / (1 - v2), delta)) ** 2 / avg(E1 * (1 - v1), E2 * (1 - v2), delta)
+    h1133 = avg((1 + v1) * (1 - 2 * v1) / E1 / (1 - v1),
+                (1 + v2) * (1 - 2 * v2) / E2 / (1 - v2), delta)
+    h1313 = 1 / (2 * avg((1 + v1) / E1, (1 + v2) / E2, delta))
+    h1212 = 0.5 * avg(E1 / (1 + v1), E2 / (1 + v2), delta)
+    h3333 = 1 / avg((1 + v1) * (1 - 2 * v1) / E1 / (1 - v1),
+                   (1 + v2) * (1 - 2 * v2) / E2 / (1 - v2), delta)
+    return np.vstack([h1111, h1133, h1313, h1212, h3333]).T
+
+Y_all = formulas(X_all)
+
+# Medidas reais (substitua pelos seus valores se quiser)
+coeficientes = ['h1111', 'h1133', 'h1313', 'h1212', 'h3333']
+h_target = np.array([99.586899, 4.001743, 7.673073, 33.005638, 1.787771])
+
+# 2. Normalização
+scaler_X = MinMaxScaler()
+scaler_Y = MinMaxScaler()
+scaler_X.fit(X_all)
+scaler_Y.fit(Y_all)
+X_norm = scaler_X.transform(X_all)
+Y_norm = scaler_Y.transform(Y_all)
+
+# Split train/test
+split = int(0.8 * N)
+X_train, X_test = X_norm[:split], X_norm[split:]
+Y_train, Y_test = Y_norm[:split], Y_norm[split:]
+
+# 3. Rede neural DeepXDE
+input_dim = 5
+output_dim = 5
+net = dde.maps.FNN([input_dim, 128, 128, 128, output_dim], activation="tanh", kernel_initializer="Glorot normal")
+data = dde.data.DataSet(X_train, Y_train, X_test, Y_test)
+model = dde.Model(data, net)
+model.compile("adam", lr=1e-3, loss="mse")
+model.train(epochs=20000, batch_size=128, display_every=2000)
+
+# 4. Função de perda inversa com peso no h1133
+def loss_inverse(X_normed):
+    X_pred = np.array(X_normed).reshape(1, -1)
+    pred_norm = model.predict(X_pred).reshape(-1)
+    pred = scaler_Y.inverse_transform(pred_norm.reshape(1, -1)).flatten()
+    weights = np.array([1, 20, 1, 1, 1])  # Peso maior para h1133
+    return np.sum(weights * (pred - h_target) ** 2)
+
+bounds_norm = [[0, 1]] * 5
+
+# 5. Busca inversa Differential Evolution
+result = differential_evolution(loss_inverse, bounds_norm, maxiter=8000, tol=1e-8)
+X_best_norm = result.x.reshape(1, -1)
+
+# 6. Parâmetros ótimos e saída formatada
+par_opt = scaler_X.inverse_transform(X_best_norm).flatten()
+h_pred = scaler_Y.inverse_transform(model.predict(X_best_norm)).flatten()
+erro_absoluto = np.abs(h_pred - h_target)
+erro_relativo = 100 * erro_absoluto / h_target
+
+tabela = pd.DataFrame({
+    'Coeficiente': coeficientes,
+    'Valor (Medido)': h_target,
+    'Valor (Identificado)': h_pred,
+    'Erro Absoluto': erro_absoluto,
+    'Erro Relativo (%)': erro_relativo
+})
+
+print('\nTabela 10:\n')
+print(tabela.to_string(index=False, float_format="%.6f"))
+print('\nParâmetros ótimos encontrados:')
+print(f' E1 = {par_opt[0]:.5f}')
+print(f' v1 = {par_opt[1]:.5f}')
+print(f' E2 = {par_opt[2]:.5f}')
+print(f' v2 = {par_opt[3]:.5f}')
+print(f'delta = {par_opt[4]:.5f}')
